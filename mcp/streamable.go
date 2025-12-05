@@ -34,6 +34,31 @@ const (
 	sessionIDHeader       = "Mcp-Session-Id"
 )
 
+// HTTPError represents a non-2xx HTTP response returned by an MCP transport.
+// It exposes the status code, status text, and a truncated copy of the
+// response body for callers that need to inspect provider-specific errors.
+type HTTPError struct {
+	// RequestSummary is a short description of the request context
+	// (for example, "sending \"initialize\"").
+	RequestSummary string
+	StatusCode     int
+	Status         string
+	// Body holds up to a small, bounded amount of the HTTP response body.
+	Body []byte
+}
+
+func (e *HTTPError) Error() string {
+	prefix := e.RequestSummary
+	if prefix != "" {
+		prefix += ": "
+	}
+	if len(e.Body) == 0 {
+		return fmt.Sprintf("%sHTTP %d %s", prefix, e.StatusCode, e.Status)
+	}
+	return fmt.Sprintf("%sHTTP %d %s: %s",
+		prefix, e.StatusCode, e.Status, strings.TrimSpace(string(e.Body)))
+}
+
 // A StreamableHTTPHandler is an http.Handler that serves streamable MCP
 // sessions, as defined by the [MCP spec].
 //
@@ -1736,7 +1761,7 @@ func (c *streamableClientConn) handleSSE(ctx context.Context, requestSummary str
 // checkResponse checks the status code of the provided response, and
 // translates it into an error if the request was unsuccessful.
 //
-// The response body is close if a non-nil error is returned.
+// The response body is closed if a non-nil error is returned.
 func (c *streamableClientConn) checkResponse(requestSummary string, resp *http.Response) (err error) {
 	defer func() {
 		if err != nil {
@@ -1752,7 +1777,16 @@ func (c *streamableClientConn) checkResponse(requestSummary string, resp *http.R
 		return fmt.Errorf("%s: failed to connect (session ID: %v): %w", requestSummary, c.sessionID, errSessionMissing)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("%s: failed to connect: %v", requestSummary, http.StatusText(resp.StatusCode))
+		// Capture a bounded amount of the response body so that callers may
+		// inspect provider-specific error details (for example, JSON-formatted
+		// errors from upstream services) without risking unbounded memory usage.
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10)) // 4KiB cap
+		return &HTTPError{
+			RequestSummary: requestSummary,
+			StatusCode:     resp.StatusCode,
+			Status:         http.StatusText(resp.StatusCode),
+			Body:           body,
+		}
 	}
 	return nil
 }
